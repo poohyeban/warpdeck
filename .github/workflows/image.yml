@@ -84,6 +84,9 @@ jobs:
             test -z "$(ls -A /var/lib/warpdeck)"
           '
 
+      - name: Verify SOCKS capacity and local forwarding
+        run: docker run --rm -i --network none --entrypoint sh warpdeck:ci -s < tests/socks-capacity.sh
+
       - name: Validate generated rules in an isolated namespace
         run: |
           docker run --rm --network none --cap-add NET_ADMIN --entrypoint sh warpdeck:ci -ec '

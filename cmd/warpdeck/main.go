@@ -26,14 +26,6 @@ const stateDir = "/var/lib/warpdeck"
 const runDir = "/run/warpdeck"
 const configPath = stateDir + "/config.json"
 
-type Socks struct {
-	Listen     string   `json:"listen"`
-	Port       int      `json:"port"`
-	Allowed    []string `json:"allowed_sources"`
-	Max        int      `json:"max_connections"`
-	Resolution string   `json:"resolution"`
-	UDP        bool     `json:"udp"`
-}
 type Egress struct {
 	IPv4 string `json:"ipv4"`
 	IPv6 string `json:"ipv6"`
@@ -181,7 +173,7 @@ func decode(b []byte) (Config, error) {
 	if e := json.Unmarshal(top["socks"], &sock); e != nil {
 		return c, e
 	}
-	if e := exactKeys(sock, "listen", "port", "allowed_sources", "max_connections", "resolution", "udp"); e != nil {
+	if e := checkSocksKeys(sock, version); e != nil {
 		return c, e
 	}
 	if e := json.Unmarshal(top["gateway"], &gw); e != nil {
@@ -241,8 +233,8 @@ func decode(b []byte) (Config, error) {
 	if c.Socks.Port < 1 || c.Socks.Port > 65535 {
 		return c, errors.New("socks.port must be 1..65535")
 	}
-	if c.Socks.Max < 1 || c.Socks.Max > 2147483647 {
-		return c, errors.New("socks.max_connections must be a positive 32-bit integer")
+	if e := c.Socks.validateTuning(); e != nil {
+		return c, e
 	}
 	if c.Socks.Resolution != "prefer_ipv6" && c.Socks.Resolution != "prefer_ipv4" {
 		return c, errors.New("socks.resolution must be prefer_ipv6 or prefer_ipv4")
@@ -337,36 +329,7 @@ func render(c Config, out string) error {
 	if e := os.MkdirAll(out, 0700); e != nil {
 		return e
 	}
-	ops := "CONNECT"
-	if c.Socks.UDP {
-		ops += ",UDPASSOC"
-	}
-	family := "64"
-	if c.Socks.Resolution == "prefer_ipv4" {
-		family = "46"
-	}
-	proxy := fmt.Sprintf("maxconn %d\ntimeouts 1 5 30 60 180 1800 15 60 15 5\nauth iponly\n", c.Socks.Max)
-	// Dual-stack sockets expose IPv4 clients as IPv4-mapped IPv6 addresses.
-	// Match those against IPv4 ACLs first, then prevent ::/0 from implicitly
-	// authorizing IPv4 clients which the IPv4 ACL did not allow.
-	var allowed4, allowed6 []string
-	for _, source := range c.Socks.Allowed {
-		prefix, _ := netip.ParsePrefix(source)
-		if prefix.Addr().Is4() {
-			mapped := netip.AddrFrom16(prefix.Addr().As16())
-			allowed4 = append(allowed4, source, netip.PrefixFrom(mapped, prefix.Bits()+96).String())
-		} else {
-			allowed6 = append(allowed6, source)
-		}
-	}
-	if len(allowed4) > 0 {
-		proxy += fmt.Sprintf("allow * %s * * %s\n", strings.Join(allowed4, ","), ops)
-	}
-	proxy += "deny * 0.0.0.0/0,::ffff:0.0.0.0/96\n"
-	if len(allowed6) > 0 {
-		proxy += fmt.Sprintf("allow * %s * * %s\n", strings.Join(allowed6, ","), ops)
-	}
-	proxy += fmt.Sprintf("deny *\nsetgid 65534\nsetuid 65534\nsocks -%s -i%s -p%d\n", family, c.Socks.Listen, c.Socks.Port)
+	proxy := render3proxy(c.Socks)
 	// Do not teach clients a route around this gateway when native egress
 	// forwards through the same interface. Later policy changes must still apply.
 	nft := "delete table inet warpdeck_gateway\ntable inet warpdeck_gateway {\n chain proxy_route { type route hook output priority -150; policy accept; meta skuid 65534 meta mark set 0x10910000; meta skuid 65534 ct direction reply meta mark set 0x10920000; }\n chain output { type filter hook output priority -10; policy accept; ip protocol 1 icmp type 5 drop; meta l4proto 58 icmpv6 type 137 drop; }\n chain forward { type filter hook forward priority -10; policy drop;\n"
@@ -479,27 +442,7 @@ func change(kind, path, value string) error {
 	} else {
 		c, e = load(configPath)
 		if e == nil && kind == "set" {
-			var m map[string]any
-			_ = json.Unmarshal(canonical(c), &m)
-			var v any
-			if e = json.Unmarshal([]byte(value), &v); e != nil {
-				return e
-			}
-			parts := strings.Split(path, ".")
-			obj := m
-			for _, p := range parts[:len(parts)-1] {
-				next, ok := obj[p].(map[string]any)
-				if !ok {
-					return errors.New("unknown configuration path")
-				}
-				obj = next
-			}
-			last := parts[len(parts)-1]
-			if _, ok := obj[last]; !ok {
-				return errors.New("unknown configuration field")
-			}
-			obj[last] = v
-			c, e = decode(canonical(m))
+			c, e = setField(c, path, value)
 		}
 	}
 	if e != nil {
@@ -635,10 +578,23 @@ func status(asJSON bool) error {
 		}
 	}
 	result := map[string]any{"name": "WarpDeck", "registration": read(runDir + "/registration-state"), "mode": mode, "requested_mode": requested, "config_path": configPath, "config_in_sync": sync, "config_error": configError, "socks": socks, "ipv4_gateway": gateway, "tunnel": tunnel, "egress": egress, "routes": routeState, "ipv6_gateway": gateway, "connectivity": readMonitorStatus()}
+	if ae == nil && socks == "running" && (mode == "proxy" || mode == "both") {
+		cap := proxyCapacity(active.Socks, "/proc", "/sys/fs/cgroup")
+		result["socks_capacity"] = cap
+	}
 	if asJSON {
 		fmt.Print(string(canonical(result)))
 	} else {
 		fmt.Printf("WarpDeck\nRegistration: %s\nMode: %s\nConfigured mode: %s\nConfiguration: %s (in sync: %t)\nSOCKS5: %s\nIPv4 gateway: %s\nWARP tunnel: %s\nIPv6 gateway: %s\nIPv4 egress: %s (route: %s)\nIPv6 egress: %s (route: %s)\n", read(runDir+"/registration-state"), mode, requested, configPath, sync, socks, gateway, tunnel, gateway, egress.IPv4, routeState["ipv4"], egress.IPv6, routeState["ipv6"])
+		if cap, ok := result["socks_capacity"].(capacity); ok {
+			fmt.Printf("SOCKS capacity: max_connections=%d requested_backlog=%d\n", cap.Max, cap.Backlog)
+			if v, ok := cap.Counters["ListenOverflows"]; ok {
+				fmt.Printf("Container TCP listen overflows: %d\n", v)
+			}
+			for _, msg := range cap.Warnings {
+				fmt.Println("Capacity warning:", msg)
+			}
+		}
 		monitor := readMonitorStatus()
 		fmt.Printf("Connectivity: %s (%s)\nDiagnostic logs: %s\n", monitor.State, monitor.Reason, logDirectory())
 		if configError != "" {

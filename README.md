@@ -10,6 +10,7 @@
 - [给部署 Agent 的操作约定](#给部署-agent-的操作约定)
 - [拉取镜像和首次启动](#拉取镜像和首次启动)
 - [镜像标签与自动发布](#镜像标签与自动发布)
+- [转发调优、资源限制与回退](TUNING.md)
 - [JSON 是唯一业务配置入口](#json-是唯一业务配置入口)
 - [命令](#命令)
 - [切换与失败处理](#切换与失败处理)
@@ -35,7 +36,7 @@
 | 持久化 | 注册身份和业务状态分别存入数据卷；重启恢复最后明确应用的配置 |
 | 宿主机接入 | 用户自行决定路由、防火墙及客户端接入；启动容器不会接管整机网络 |
 
-提供 GHCR 镜像，稳定部署建议使用 **`ghcr.io/poohyeban/warpdeck:0.0.3`** 并固定 digest，也可从源码构建。仅支持 **Linux amd64**，没有 ARM64 原生镜像。SOCKS 使用来源 IP 认证，不提供用户名/密码认证；如果多个客户端经过同一个 NAT，容器只能按它实际看到的来源地址区分。**仓库的通用 Compose 仍默认使用 `latest`，将 TCP 40000 发布到宿主机所有地址，默认 JSON 允许全部来源。** 首次启动前必须按所需接入范围调整；仅供本机或容器使用时，按[本机部署步骤](#仅本机与其他容器使用-socks5)限制入口。
+提供 GHCR 镜像，稳定部署建议使用 **`ghcr.io/poohyeban/warpdeck:0.0.4`** 并固定 digest，也可从源码构建。仅支持 **Linux amd64**，没有 ARM64 原生镜像。SOCKS 使用来源 IP 认证，不提供用户名/密码认证；如果多个客户端经过同一个 NAT，容器只能按它实际看到的来源地址区分。**仓库的通用 Compose 仍默认使用 `latest`，将 TCP 40000 发布到宿主机所有地址，默认 JSON 允许全部来源。** 首次启动前必须按所需接入范围调整；仅供本机或容器使用时，按[本机部署步骤](#仅本机与其他容器使用-socks5)限制入口。
 
 ## 给部署 Agent 的操作约定
 
@@ -73,13 +74,13 @@ cd warpdeck
 
 ```sh
 mkdir warpdeck && cd warpdeck
-curl -fL https://raw.githubusercontent.com/poohyeban/warpdeck/v0.0.3/compose.yaml -o compose.yaml
+curl -fL https://raw.githubusercontent.com/poohyeban/warpdeck/v0.0.4/compose.yaml -o compose.yaml
 ```
 
 以上两种方式选一种即可。先按接入范围修改 Compose 的 `ports`（[本机示例](#仅本机与其他容器使用-socks5)），再选择镜像。以下写入命令只用于尚无 `.env` 的新目录；已有文件只修改 `WARPDECK_IMAGE` 一项，保留其他变量：
 
 ```sh
-printf '%s\n' 'WARPDECK_IMAGE=ghcr.io/poohyeban/warpdeck:0.0.3' > .env
+printf '%s\n' 'WARPDECK_IMAGE=ghcr.io/poohyeban/warpdeck:0.0.4' > .env
 ```
 
 检查宿主机环境后拉取、启动：
@@ -120,7 +121,7 @@ curl -g --fail --max-time 20 --socks5-hostname 127.0.0.1:40000 'https://[2606:47
 
 ## 镜像标签与自动发布
 
-当前版本：[v0.0.3](https://github.com/poohyeban/warpdeck/releases/tag/v0.0.3)。新增每分钟真实联网检查、有冷却限制的自动恢复和持久化诊断日志，详情见 [更新记录](CHANGELOG.md)。
+当前版本：[v0.0.4](https://github.com/poohyeban/warpdeck/releases/tag/v0.0.4)。新增 SOCKS 并发与队列独立调节、TCP 和超时设置、容器资源配置及容量诊断，详情见 [更新记录](CHANGELOG.md)。
 
 镜像地址：[ghcr.io/poohyeban/warpdeck](https://github.com/poohyeban/warpdeck/pkgs/container/warpdeck)。构建记录：[GitHub Actions](https://github.com/poohyeban/warpdeck/actions/workflows/image.yml)。
 
@@ -129,19 +130,19 @@ curl -g --fail --max-time 20 --socks5-hostname 127.0.0.1:40000 'https://[2606:47
 | `ghcr.io/poohyeban/warpdeck:latest` | `main` 分支最近一次成功发布，通用 Compose 的回退默认值，可能先于稳定版本变化 |
 | `ghcr.io/poohyeban/warpdeck:main` | 与主分支发布对应 |
 | `ghcr.io/poohyeban/warpdeck:sha-<完整提交 SHA>` | 按源码提交查找镜像；同一提交重新构建时仍可能更新 |
-| `ghcr.io/poohyeban/warpdeck:0.0.3` | 对应 `v0.0.3` 版本标签，通过发布工作流构建 |
-| `ghcr.io/poohyeban/warpdeck:0.0.3@sha256:<摘要>` | 同时标明版本并固定镜像内容，建议用于稳定部署；摘要以实际拉取结果为准 |
+| `ghcr.io/poohyeban/warpdeck:0.0.4` | 对应 `v0.0.4` 版本标签，通过发布工作流构建 |
+| `ghcr.io/poohyeban/warpdeck:0.0.4@sha256:<摘要>` | 同时标明版本并固定镜像内容，建议用于稳定部署；摘要以实际拉取结果为准 |
 
 通过环境变量选择已有标签或 digest。建议把选择写入本机 `.env`（已被 Git 忽略），之后每次 Compose 操作都会使用同一镜像：
 
 ```sh
 # 先拉取目标版本，再检查其仓库摘要与源码版本
-docker pull ghcr.io/poohyeban/warpdeck:0.0.3
-docker image inspect ghcr.io/poohyeban/warpdeck:0.0.3 \
+docker pull ghcr.io/poohyeban/warpdeck:0.0.4
+docker image inspect ghcr.io/poohyeban/warpdeck:0.0.4 \
   --format 'digests={{json .RepoDigests}} version={{index .Config.Labels "org.opencontainers.image.version"}} revision={{index .Config.Labels "org.opencontainers.image.revision"}}'
 ```
 
-把 `.env` 的 `WARPDECK_IMAGE` 改为 `ghcr.io/poohyeban/warpdeck:0.0.3@sha256:<RepoDigests 中的实际摘要>`，不要把示例占位符原样写入。`RepoDigests` 中仓库引用的摘要用于拉取固定内容，不能用容器 ID、源码 SHA 或随意选取的本地镜像 ID 替代。随后执行 `docker compose config --quiet` 和 `docker compose config --images` 核对解析结果；shell 中同名变量也可能覆盖 `.env`。
+把 `.env` 的 `WARPDECK_IMAGE` 改为 `ghcr.io/poohyeban/warpdeck:0.0.4@sha256:<RepoDigests 中的实际摘要>`，不要把示例占位符原样写入。`RepoDigests` 中仓库引用的摘要用于拉取固定内容，不能用容器 ID、源码 SHA 或随意选取的本地镜像 ID 替代。随后执行 `docker compose config --quiet` 和 `docker compose config --images` 核对解析结果；shell 中同名变量也可能覆盖 `.env`。
 
 `latest` 和 `main` 是移动标签，版本标签也不能替代内容摘要；获取镜像的新版本需要手动 `pull` 并重建容器，运行中的容器不会自动更新。仅发布 `linux/amd64`；Apple Silicon 或 ARM VPS 不属于原生支持平台。
 
@@ -199,6 +200,10 @@ docker image inspect ghcr.io/poohyeban/warpdeck:0.0.3 \
 | `socks.listen` | SOCKS 监听 IP，可设本地 IPv4/IPv6 地址或通配地址 |
 | `socks.port` | SOCKS TCP 端口，1–65535 |
 | `socks.allowed_sources` | 允许连接 SOCKS 的来源 IP/CIDR，支持 IPv4/IPv6；`[]` 拒绝全部 |
+| `socks.backlog` | 可选，等待队列长度。0 或省略时沿用 3proxy 自动值 |
+| `socks.buffer_bytes` | 可选，0 使用默认缓冲，或填 4096–1048576 字节 |
+| `socks.tcp_nodelay`、`socks.tcp_keepalive` | 可选，布尔值，默认不添加对应 TCP 选项 |
+| `socks.timeouts` | 可选，按名称覆盖单个或多个超时，单位秒 |
 | `socks.max_connections` | 最大并发连接数，正整数，最大 2147483647；实际容量受资源和文件描述符限制 |
 | `socks.resolution` | `prefer_ipv6` 或 `prefer_ipv4`，只决定域名解析优先顺序 |
 | `socks.udp` | 是否启用 SOCKS5 UDP ASSOCIATE |
@@ -207,7 +212,7 @@ docker image inspect ghcr.io/poohyeban/warpdeck:0.0.3 \
 | `gateway.masquerade.ipv4` / `.ipv6` | 分别启用或关闭该地址族的源地址伪装（默认均为 `true`） |
 | `gateway.tcp_mss` | TCP MSS 上限，1–65535；`0` 关闭调整 |
 
-所有字段必填。未知字段、重复 JSON 键、错误类型、无效地址和越界参数均会被拒绝。CIDR 会规范化并去重。允许任意有效来源范围，包括 `0.0.0.0/0` 和 `::/0`；`0.0.0.0` 本身表示单个地址，并不等于 `/0`。`[]` 表示拒绝全部来源。白名单匹配**容器实际看到的来源地址**，经过 NAT 后可能是宿主机或桥接网关地址。
+除上表注明的可选调优字段外，原有字段均必填。未知字段、重复 JSON 键、错误类型、无效地址和越界参数均会被拒绝。CIDR 会规范化并去重。允许任意有效来源范围，包括 `0.0.0.0/0` 和 `::/0`；`0.0.0.0` 本身表示单个地址，并不等于 `/0`。`[]` 表示拒绝全部来源。白名单匹配**容器实际看到的来源地址**，经过 NAT 后可能是宿主机或桥接网关地址。
 
 旧版 `version: 1` 配置读取时转换为等价策略：IPv4 `warp`、IPv6 `native`、IPv4 masquerade 开启、IPv6 masquerade 关闭，保留原模式与来源列表。仅查看不会重写文件；保存或明确应用后使用 v2。新默认值不会覆盖已有数据卷。旧镜像无法读取 v2，降级需配套恢复升级前配置。
 
@@ -531,6 +536,8 @@ docker compose down
 docker compose up -d
 ```
 
+**高并发部署**建议先看[转发调优指南](TUNING.md)。例如同时设置 `socks.max_connections=128` 和 `socks.backlog=128`，并在部署目录的 `.env` 中配置 `WARPDECK_MEM_LIMIT`、`WARPDECK_MEMSWAP_LIMIT`、`WARPDECK_PIDS_LIMIT`。查看 [示例](.env.example) 和 `warpdeck status --json` 的 `socks_capacity`。
+
 Compose 默认限制容器内存为 256 MiB、内存与 Swap 合计为 384 MiB、进程数为 96。`memswap_limit` 不会替宿主机创建 Swap；实际是否可用取决于宿主机。最大 SOCKS 并发默认为 32，资源消耗还取决于官方客户端版本、流量和连接数，不保证固定内存占用。日志每份 2 MiB、最多 2 份。
 
 更新前保留当前镜像，并备份两个数据卷到仓库外的私有位置。`warp-data` 含 WARP 身份；`warpdeck-state` 含请求配置和已应用快照，应同时保留。分享诊断材料前检查账户信息，不要提交卷内容或实际部署的 Compose 覆盖文件。
@@ -559,6 +566,8 @@ docker compose exec warp warpdeck status
 只下载了 Compose 文件的用户也能执行上述升级，不需要 `git pull` 或源码构建。需要更新 Compose 本身时单独审查部署文件变化；不要覆盖自己已有的网络配置。自行构建的用户使用 `sh build.sh` 重建，并保持 `.env` 指向本地镜像。
 
 升级保留原数据卷和 Compose 项目名。不要随意改变项目目录名或 `-p` 项目名：Compose 会按项目名寻找数据卷，名称变化可能表现为“身份丢失、重新要求注册”。需要固定名称时，在首次部署就选定 `docker compose -p <项目名> ...` 并持续使用。
+
+**0.0.4 回退提示**：旧版不识别新增的调优键。按[调优指南](TUNING.md#回退)先恢复兼容的 `config.json` 和 `applied.json`。
 
 若需要回退镜像，且旧版本与现有数据格式兼容，将 `.env` 中的 `WARPDECK_IMAGE` 改为此前记录的 `warpdeck:before-update-<时间>`（保留其他变量），然后执行：
 
