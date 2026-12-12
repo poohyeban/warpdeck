@@ -4,6 +4,16 @@
 
 容器只处理送到它的流量，负责容器内的服务、配置与进程恢复。用户自行配置接入和宿主机路由、防火墙。项目不包含宿主机接入服务，不挂载 Docker socket，不使用宿主机网络命名空间。
 
+## 阅读路径
+
+| 你想做什么 | 从这里开始 |
+|---|---|
+| 第一次部署，只让本机程序接入 | [限制监听与允许来源](#仅本机与其他容器使用-socks5)，再按[部署步骤](#拉取镜像和首次启动)启动 |
+| 已有服务偶尔等待很久 | [查看容器内的监听队列和资源计数](TUNING.md#3-验收) · [排障顺序](TUNING.md#排障顺序) |
+| 增加并发，调整超时和 TCP 选项 | [配置参数](TUNING.md#socks-参数) · [完整 JSON 示例](TUNING.md#完整配置示例) |
+| 升级或恢复旧版本 | [保存基线与升级](TUNING.md#旧部署升级与验收) · [回退](TUNING.md#回退) |
+| 了解内部实现或评估其他引擎 | [架构说明](ARCHITECTURE.md) · [3proxy 和 sing-box 对照实验](TUNING.md#对照实验与引擎选择) |
+
 ## 目录
 
 - [功能与边界](#功能与边界)
@@ -619,18 +629,29 @@ WarpDeck 会维护官方客户端的排除表，让自己的路由策略控制�
 .
 ├── .github/workflows/image.yml  # 构建、检查并发布到 GHCR
 ├── Dockerfile                  # 多阶段构建与运行依赖
+├── ARCHITECTURE.md             # 请求路径、组件职责、配置切换与恢复
+├── TUNING.md                   # 容量规划、升级验收、排障和回退
+├── .env.example                # 容器资源限额示例
 ├── CHANGELOG.md                # 版本更新记录
 ├── compose.yaml                # 默认拉取 GHCR；无宿主机接管脚本
 ├── config.example.json         # 完整默认业务配置：SOCKS、双栈 WARP、允许全部来源
 ├── build.sh                    # 镜像构建入口
 ├── cmd/warpdeck/
 │   ├── main.go                 # 配置校验、命令、配置渲染与状态
+│   ├── socks.go                # 可选转发参数、超时与配置编辑
+│   ├── proxy_3proxy.go         # 3proxy 指令与双栈来源规则
+│   ├── capacity.go             # 监听溢出与容器资源计数
+│   ├── watchdog*.go            # 联网探测、恢复与诊断记录
+│   ├── socks_test.go           # 调优参数、兼容与计数测试
 │   └── main_test.go            # 配置解析与渲染测试
 ├── entrypoint.sh               # 注册等待、隧道和服务监督、明确应用
 ├── healthcheck.sh              # 容器健康检查
 ├── common.sh                   # 监督脚本共用函数
 ├── scripts/fetch-packages.sh   # WARP 签名源下载与 3proxy SHA-256 校验
 ├── tests/
+│   ├── socks-capacity.sh       # 离线真实转发、队列和状态检查
+│   ├── recovery-supervisor.sh  # 恢复与配置切换回归测试
+│   ├── watchdog-runtime.py     # 隔离监控测试
 │   ├── integration.py          # 隔离网络端到端验证
 │   ├── route-pipeline.sh       # pipefail/SIGPIPE 路由检测回归测试
 │   └── udp_probe.py            # UDP DNS 与 SOCKS5 UDP 探测

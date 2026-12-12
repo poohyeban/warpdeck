@@ -2,6 +2,11 @@
 
 从 v0.0.4 起，SOCKS 容量、等待队列、缓冲和超时可以独立调整。无需重编译镜像。先按现有负载留出容器资源，再调整转发参数，最后用同一类请求对比调整前后的数据。
 
+- [设置并发和资源](#示例同时处理较多短连接)
+- [参数表](#socks-参数) · [完整配置](#完整配置示例) · [容量估算](#容量怎么估算)
+- [升级与验收](#旧部署升级与验收) · [排障](#排障顺序) · [回退](#回退)
+- [对照实验](#对照实验与引擎选择) · [配置生命周期和架构](ARCHITECTURE.md)
+
 ## 两处配置，各自生效
 
 | 配置 | 控制内容 | 生效方式 |
@@ -98,6 +103,166 @@ docker compose exec -T warp ss -lnt
 - 看 `pids.peak`、`memory.peak` 离上限还有多少余量，再与上游 SOCKS 握手超时、实际传输成功率和延迟对照。状态中的警告只列出可确定的冲突。
 - 排队只能吸收短突发。若长时间并发已满，应先评估工作线程、描述符、内存及出口能力。一次只调整一组相关参数。
 
+## 完整配置示例
+
+场景为宿主机上的应用使用本机代理，Docker 桥接网关为 `172.28.80.1`。先核实实际容器网关。地址不同时请替换白名单中的示例地址。此示例仅发布给宿主机，禁用网关转发，启用双栈 WARP。若来自其他容器的请求也要接入，按需增加确切来源。
+
+Compose 的 `ports` 段应只保留所需的发布规则。下例左边的 40000 是宿主机端口，右边的 1080 对应 JSON 的 `socks.port`。已有部署继续使用已有映射。
+
+```yaml
+ports:
+  - "127.0.0.1:40000:1080/tcp"
+```
+
+```json
+{
+  "version": 2,
+  "mode": "proxy",
+  "socks": {
+    "listen": "::",
+    "port": 1080,
+    "allowed_sources": ["127.0.0.1/32", "::1/128", "172.28.80.1/32"],
+    "max_connections": 128,
+    "backlog": 128,
+    "buffer_bytes": 0,
+    "tcp_nodelay": false,
+    "tcp_keepalive": false,
+    "timeouts": {
+      "byte_short": 1, "byte_long": 5,
+      "string_short": 30, "string_long": 60,
+      "connection_short": 180, "connection_long": 1800,
+      "dns": 15, "chain": 60, "connect": 15, "connectback": 5
+    },
+    "resolution": "prefer_ipv6",
+    "udp": true
+  },
+  "gateway": {
+    "interface": "eth0",
+    "allowed_sources": [],
+    "tcp_mss": 1220,
+    "masquerade": {"ipv4": true, "ipv6": true}
+  },
+  "egress": {"ipv4": "warp", "ipv6": "warp"}
+}
+```
+
+将完整示例保存为部署目录内的 `candidate.json`，按需编辑。以下命令先验证再导入，最后一条会立即切换配置。只调整已有服务的两个参数时，优先使用前面的 `config set` 方法，避免用示例中的白名单替换现有策略。
+
+```sh
+docker compose cp ./candidate.json warp:/tmp/warpdeck-candidate.json
+docker compose exec -T warp warpdeck config validate /tmp/warpdeck-candidate.json
+docker compose exec -T warp warpdeck config apply /tmp/warpdeck-candidate.json
+```
+
+如果需要 UDP，客户端还要能访问代理应答中返回的地址和动态 UDP 端口。这里的 TCP 端口映射只供控制连接和 TCP 请求使用。请从实际客户端另测 UDP。
+
+## 容量怎么估算
+
+- **持续并发**：观察同一时刻保持打开的连接数。一次页面加载可能触发多次连接，长轮询和视频也会占用连接槽。每分钟发起 120 次请求不代表需要 120 个并发槽。
+- **瞬时排队**：应用短时间来不及 accept 时，内核会暂存已建立连接。若并发有余量但出现溢出，可优先增大 backlog。若活动连接已经持续占满，单独延长队列可能让请求等得更久。
+- **线程预算**：3proxy 按连接使用工作线程。假设非工作线程峰值为 50，目标并发为 128，基础预算就约为 178，还需要给健康检查、管理命令和波动留余量。256 是这一示例的试用值。
+- **内存预算**：同时观察 RSS、cgroup 的 `memory.current`、`memory.peak` 和 Swap。文件缓存也会被计入 cgroup。假设每条连接每个方向都使用 32 KiB 缓冲，128 路仅这部分约为 8 MiB。该估算未计入协议栈、线程栈、WARP 和其他进程，不能用作容器内存上限。
+- **文件描述符**：每条 TCP 转发至少涉及客户端和上游两个套接字，另有监听、DNS 和日志等开销。若出现 `too many open files`，先查看进程实际软上限，再决定是否需要 Compose 的 `ulimits.nofile`。
+
+## 旧部署升级与验收
+
+以下命令假设服务名是 `warp`，部署目录使用 `compose.yaml`。如果平时使用 `-p`、`-f` 或 `--env-file`，每一步都继续使用相同参数，避免创建第二套项目或卷。先检查 `config_in_sync`，如有未应用配置，单独保存并确认是否要保留。
+
+### 1. 保存基线
+
+备份放在本机私有目录，避免上传环境变量、状态或来源信息。若使用额外的覆盖文件，也一并备份。
+
+```sh
+set -eu
+umask 077
+backup=$(mktemp -d "$HOME/warpdeck-backup.XXXXXXXX")
+printf '备份目录 %s\n' "$backup"
+cp compose.yaml "$backup/"
+if [ -f .env ]; then cp .env "$backup/"; fi
+cid=$(docker compose ps -q warp)
+test -n "$cid"
+docker compose exec -T warp warpdeck status --json > "$backup/status-before.json"
+docker compose cp warp:/var/lib/warpdeck/config.json "$backup/config.json"
+docker compose cp warp:/var/lib/warpdeck/applied.json "$backup/applied.json"
+docker inspect -f '{{.Image}}' "$cid" > "$backup/image-id"
+docker image tag "$(cat "$backup/image-id")" "warpdeck:rollback-$(basename "$backup")"
+docker inspect -f '{{range .Mounts}}{{println .Destination .Name}}{{end}}' "$cid"
+docker inspect -f '{{range .NetworkSettings.Networks}}{{println .Gateway}}{{end}}' "$cid"
+```
+
+以上针对已经成功应用过配置的实例。若缺失 `applied.json`，先核实当前启动和注册状态。上面的命令仅保留业务回退所需的文件。按 [README 的升级说明](README.md#日常维护与升级)另行私密备份两个数据卷，升级继续使用原身份卷。
+
+### 2. 核对并升级
+
+合并上述 Compose 变量和 `.env`。保留并更新原来的镜像设置。先拉取并核对镜像，再在维护时间重建。若镜像引用使用固定 digest，应从目标版本的 `RepoDigests` 取得新值。
+
+```sh
+docker compose config --quiet
+docker compose config --images
+docker compose pull warp
+docker compose up -d --no-deps --pull never warp
+docker inspect -f '{{.State.Health.Status}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.PidsLimit}}' "$(docker compose ps -q warp)"
+docker compose exec -T warp warpdeck status --json
+```
+
+采用上述 512/640/256 示例时，Docker 返回的数值应为 `536870912 671088640 256`。如果仍是旧值，检查模板是否还是固定数字、是否有同名 shell 环境变量或 Compose 覆盖文件。确认启动成功后再应用 SOCKS 参数。
+
+### 3. 验收
+
+```sh
+docker compose exec -T warp warpdeck status --json
+docker compose exec -T warp ss -lnt
+docker compose exec -T warp sh -c 'cat /proc/$(cat /run/warpdeck/proxy.pid)/limits'
+docker compose exec -T warp sh -c 'cat /sys/fs/cgroup/pids.events /sys/fs/cgroup/memory.events'
+```
+
+最后两条分别用于运行中的 SOCKS 和 cgroup v2 环境。下面是字段示意，数字用于说明读法。
+
+```json
+{
+  "config_in_sync": true,
+  "socks": "running",
+  "socks_capacity": {
+    "max_connections": 128,
+    "requested_backlog": 128,
+    "somaxconn": 4096,
+    "counters": {
+      "ListenDrops": 0,
+      "ListenOverflows": 0,
+      "pids.current": 45,
+      "pids.peak": 90,
+      "pids.max": 256,
+      "memory.current": 201326592,
+      "memory.peak": 268435456,
+      "memory.max": 536870912,
+      "memory.swap.current": 0
+    }
+  }
+}
+```
+
+实际 `ss -lnt` 中，LISTEN 行的 Recv-Q 表示当前排队数，Send-Q 显示监听队列上限。看到 `0 128` 表示采样时等待数为 0，上限为 128。没有 `socks_capacity` 时，检查是否为纯网关模式、工作进程是否已就绪以及镜像版本。
+
+按前面示例的本机端口测试两个地址族。命令只显示出口类型，若实际使用其他端口，应替换 40000。
+
+```sh
+curl -fsS --max-time 15 --socks5-hostname 127.0.0.1:40000 https://1.1.1.1/cdn-cgi/trace | grep '^warp='
+curl -gfsS --max-time 15 --socks5-hostname 127.0.0.1:40000 'https://[2606:4700:4700::1111]/cdn-cgi/trace' | grep '^warp='
+```
+
+两个地址族都选 WARP 时，预期都是 `warp=on` 或 `warp=plus`。随后在真实应用上复测曾经触发超时的负载，比较前后的握手超时和容器计数增量。记录观察窗口、请求数及 P95。低负载下健康检查通过只能证明当时可用。
+
+## 排障顺序
+
+| 症状 | 先核对 | 下一步 |
+|---|---|---|
+| 显示配置合法，行为没变 | `config_in_sync` 和 `config_error` | 确认是否只保存未 reload，或应用失败后恢复了旧设置 |
+| 宿主机队列很大，代理仍超时 | 进入服务容器看监听队列和溢出增量 | 结合并发、线程和上游响应分开排查 |
+| `pids.events` 的 max 增长 | 活跃和峰值线程、`pids.max` | 先提高任务额度或降低并发目标 |
+| 内存 max 事件增长 | 回收、Swap、OOM、转发延迟 | 判断是否持续承压，避免同时扩大所有缓冲 |
+| 大部分请求正常，域名偶发慢 | 同时比较 IP 目标与域名目标 | 检查 DNS 及地址族可用性，保留相同出口对照 |
+| 监听队列无溢出，远端仍慢 | 同一路径真实请求、WARP 连通性和目标响应 | 继续排查出口及目标，避免盲目加大 backlog |
+
 ## 对照实验与引擎选择
 
 在限制为 1 CPU、仅有回环网络的 Linux amd64 容器内，客户端同时建立 SOCKS5 TCP CONNECT 并校验回显，保持连接到整批结束。每条超时 2 秒。此测试不经过公网或 WARP。
@@ -119,3 +284,32 @@ docker run --rm -i --network none --entrypoint sh warpdeck:ci -s < tests/socks-c
 ## 回退
 
 回退到 0.0.3 前，先用新版本把新增设置恢复为缺省值并 reload，确认 `config.json` 和 `applied.json` 都不含新增键。也可在停服期间将这两份文件一起还原到升级前备份。旧版本严格拒绝未知键。再恢复原 Compose 限制与镜像摘要，沿用相同数据卷。不要删除注册身份或卷。
+
+### 运行中回退到升级前配置
+
+如果新服务可用，在同一个终端中使用前面设置的 `backup`。换终端后，先将变量恢复为实际备份目录。确认目录里是这次升级前的记录。
+
+```sh
+test -s "$backup/applied.json"
+docker compose cp "$backup/applied.json" warp:/tmp/warpdeck-previous.json
+docker compose exec -T warp warpdeck config validate /tmp/warpdeck-previous.json
+docker compose exec -T warp warpdeck config apply /tmp/warpdeck-previous.json
+docker compose exec -T warp warpdeck status --json
+```
+
+这会把旧的已应用配置同时写入请求文件和已应用文件。原先未应用的修改仍保存在备份中的 `config.json`，请另行比对，避免意外应用。只想恢复转发参数时，可以在确认状态后停在此处。
+
+### 同时回退镜像
+
+先恢复备份中的 Compose 文件、环境文件及覆盖文件。若升级前没有 `.env`，将此次新增的环境文件移到备份目录，保留后来新增的其他业务变量。确认还在原项目名和相同的卷上。下面的示例适用于通过 `WARPDECK_IMAGE` 指定镜像的模板。
+
+```sh
+rollback_image="warpdeck:rollback-$(basename "$backup")"
+test "$(docker image inspect -f '{{.Id}}' "$rollback_image")" = "$(cat "$backup/image-id")"
+WARPDECK_IMAGE="$rollback_image" docker compose config --images
+# 核对上一步输出包含回退镜像，再执行重建。
+WARPDECK_IMAGE="$rollback_image" docker compose up -d --no-deps --pull never warp
+docker compose exec -T warp warpdeck status --json
+```
+
+命令前的变量仅对这一次命令生效。验证恢复后，把确定的镜像引用持久化到自己的部署配置，并重新跑两种地址族的验收。若新服务已经无法启动，先停止该服务，在维护窗口通过原状态卷恢复备份的两份文件，再用旧镜像启动。不要在监督进程仍运行时直接覆盖 `applied.json`。
