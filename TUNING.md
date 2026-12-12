@@ -14,19 +14,31 @@
 | 部署目录的 `.env` 和 `compose.yaml` | 容器内存、内存与 Swap 合计、进程及线程数 | 使用新版 Compose 模板或移植对应的三行变量，执行 `docker compose up -d --no-deps warp` 重建服务 |
 | 容器内 `/var/lib/warpdeck/config.json` | SOCKS 监听、来源、并发、队列、转发缓冲、TCP 和超时 | `config set` 只保存。执行 `warpdeck reload` 后应用。完整文件也可用 `config apply FILE` |
 
+### 判断需要执行的操作
+
+| 变化 | 操作 |
+|---|---|
+| 维护者修改 `compose.yaml` 资源回退值 | 改模板即可。旧部署先检查已有 `.env` 和 shell 覆盖，再按需合并。实际资源限制改变时才需要重新创建服务，单独 restart 不会载入新限制 |
+| 维护者修改仓库 `config.example.json` | Dockerfile 会把此文件复制到 `/etc/warpdeck/default.json`。推送 main 后等 GitHub Actions 重新构建并发布镜像，按提交号拉取验证 |
+| 空状态卷首次启动 | 入口脚本在 `config.json` 缺失时复制镜像模板。新模板明确写入 128 并发和 128 队列 |
+| 已有状态卷 | 更换镜像保留现有配置，重启优先使用 `applied.json`。只改运行参数时，按下文保存、验证并 reload，无需构建镜像或重建容器 |
+| 当前值已经符合目标 | 只做验收。不要为同步默认值中断服务 |
+
+资源紧张时可以在 `.env` 显式使用 `256m`、`384m`、`96`，同时把 `socks.max_connections` 调到 32、`socks.backlog` 调到 0 来恢复旧版容量策略。缩容时先降低并发并验证实测峰值能留出余量，再缩减容器资源。保留自定义的端口、来源和出口策略。
+
 **升级前**备份部署文件和状态卷中的 `config.json`、`applied.json`。保留镜像摘要、端口绑定、卷名、来源限制和注册身份。更换镜像、重建容器或应用 SOCKS 变更会中断现有代理连接。使用独立管理通道，选择可中断的维护时间。
 
 从旧部署升级时，合并下列字段到已有的 `services.warp` 下。只替换镜像不会让旧版写死的 Compose 数值读取环境变量。
 
 ```yaml
-mem_limit: ${WARPDECK_MEM_LIMIT:-256m}
-memswap_limit: ${WARPDECK_MEMSWAP_LIMIT:-384m}
-pids_limit: ${WARPDECK_PIDS_LIMIT:-96}
+mem_limit: ${WARPDECK_MEM_LIMIT:-512m}
+memswap_limit: ${WARPDECK_MEMSWAP_LIMIT:-640m}
+pids_limit: ${WARPDECK_PIDS_LIMIT:-256}
 ```
 
 ## 示例：同时处理较多短连接
 
-下面是一个起点，适合有额外资源的主机。将 [示例环境变量](.env.example) 合并进现有 `.env`，保留 `WARPDECK_IMAGE` 及其他设置。
+下列数值与新模板一致。新部署无需重复填写。旧部署若要显式固定这些上限，将 [示例环境变量](.env.example) 合并进现有 `.env`，保留 `WARPDECK_IMAGE` 及其他设置。
 
 ```dotenv
 WARPDECK_MEM_LIMIT=512m
@@ -42,7 +54,7 @@ docker compose up -d --no-deps warp
 docker compose exec -T warp warpdeck status --json
 ```
 
-确认容器恢复健康，再从下面两种方式中选一种修改 SOCKS 参数。
+确认容器恢复健康。仅当 SOCKS 参数需要调整时，从下面两种方式中选一种。
 
 **直接编辑 JSON** 时，只变更现有 `socks` 对象中的同名字段。以下为片段，保留其他键，尤其是 `listen`、`port` 和 `allowed_sources`。
 
@@ -75,8 +87,8 @@ docker compose exec -T warp ss -lnt
 
 | 字段 | 缺省值 | 含义 |
 |---|---|---|
-| `socks.max_connections` | 原示例 32 | 3proxy 活动连接上限，必填，范围 1–2147483647 |
-| `socks.backlog` | 0 | 0 沿用 3proxy 的 `1 + floor(max_connections / 8)`，也可单独指定 1–2147483647。Linux 会按容器的 `somaxconn` 截断 |
+| `socks.max_connections` | 首次 128 | 3proxy 活动连接上限，必填，范围 1–2147483647 |
+| `socks.backlog` | 首次 128 | 省略或写 0 沿用 3proxy 的 `1 + floor(max_connections / 8)`，也可单独指定 1–2147483647。Linux 会按容器的 `somaxconn` 截断 |
 | `socks.buffer_bytes` | 0 | 0 使用 3proxy 默认缓冲。可指定 4096–1048576 字节。增大会提高并发下的潜在内存占用 |
 | `socks.tcp_nodelay` | false | 为客户端和上游 TCP 套接字请求 TCP_NODELAY。可对比小消息延迟和包数 |
 | `socks.tcp_keepalive` | false | 为两侧 TCP 请求 SO_KEEPALIVE，探测周期由内核决定 |

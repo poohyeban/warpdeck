@@ -8,7 +8,8 @@
       "0.0.0.0/0",
       "::/0"
     ],
-    "max_connections": 32,
+    "max_connections": 128,
+    "backlog": 128,
     "resolution": "prefer_ipv6",
     "udp": true
   },

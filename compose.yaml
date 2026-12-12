@@ -3,9 +3,9 @@ services:
     image: ${WARPDECK_IMAGE:-ghcr.io/poohyeban/warpdeck:latest}
     platform: linux/amd64
     restart: unless-stopped
-    mem_limit: ${WARPDECK_MEM_LIMIT:-256m}
-    memswap_limit: ${WARPDECK_MEMSWAP_LIMIT:-384m}
-    pids_limit: ${WARPDECK_PIDS_LIMIT:-96}
+    mem_limit: ${WARPDECK_MEM_LIMIT:-512m}
+    memswap_limit: ${WARPDECK_MEMSWAP_LIMIT:-640m}
+    pids_limit: ${WARPDECK_PIDS_LIMIT:-256}
     security_opt: [no-new-privileges:true]
     healthcheck:
       test: [CMD, /usr/local/sbin/healthcheck.sh]

@@ -9,11 +9,33 @@ import (
 	"testing"
 )
 
-func TestSocksCompatibility(t *testing.T) {
+func TestFreshSocksDefaults(t *testing.T) {
 	c, err := decode(fixture(t))
 	if err != nil {
 		t.Fatal(err)
 	}
+	if c.Socks.Max != 128 || c.Socks.Backlog != 128 || !strings.HasPrefix(render3proxy(c.Socks), "maxconn 128\nbacklog 128\n") {
+		t.Fatal("unexpected fresh install capacity", c.Socks)
+	}
+}
+
+func legacySocksConfig(t *testing.T) Config {
+	t.Helper()
+	current, err := decode(fixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.Socks.Max = 32
+	current.Socks.Backlog = 0
+	c, err := decode(canonical(current))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestSocksCompatibility(t *testing.T) {
+	c := legacySocksConfig(t)
 	p := render3proxy(c.Socks)
 	if c.Socks.requestedBacklog() != 5 || !strings.HasPrefix(p, "maxconn 32\ntimeouts 1 5 30 60 180 1800 15 60 15 5\nauth iponly\n") || !strings.HasSuffix(p, "socks -64 -i:: -p1080\n") {
 		t.Fatal(p)
@@ -35,10 +57,7 @@ func TestSocksCompatibility(t *testing.T) {
 }
 
 func TestSocksTuningRoundTrip(t *testing.T) {
-	base, e := decode(fixture(t))
-	if e != nil {
-		t.Fatal(e)
-	}
+	base := legacySocksConfig(t)
 	c := base
 	for _, op := range [][2]string{
 		{"socks.max_connections", "128"}, {"socks.backlog", "128"}, {"socks.buffer_bytes", "32768"},

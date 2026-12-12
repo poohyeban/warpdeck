@@ -46,11 +46,37 @@
 | 持久化 | 注册身份和业务状态分别存入数据卷；重启恢复最后明确应用的配置 |
 | 宿主机接入 | 用户自行决定路由、防火墙及客户端接入；启动容器不会接管整机网络 |
 
-提供 GHCR 镜像，稳定部署建议使用 **`ghcr.io/poohyeban/warpdeck:0.0.4`** 并固定 digest，也可从源码构建。仅支持 **Linux amd64**，没有 ARM64 原生镜像。SOCKS 使用来源 IP 认证，不提供用户名/密码认证；如果多个客户端经过同一个 NAT，容器只能按它实际看到的来源地址区分。**仓库的通用 Compose 仍默认使用 `latest`，将 TCP 40000 发布到宿主机所有地址，默认 JSON 允许全部来源。** 首次启动前必须按所需接入范围调整；仅供本机或容器使用时，按[本机部署步骤](#仅本机与其他容器使用-socks5)限制入口。
+提供 GHCR 镜像，使用本页新默认值时，建议选择 **通过 CI 的 main 提交** 并固定镜像 digest，也可从源码构建。仅支持 **Linux amd64**，没有 ARM64 原生镜像。SOCKS 使用来源 IP 认证，不提供用户名/密码认证；如果多个客户端经过同一个 NAT，容器只能按它实际看到的来源地址区分。**仓库的通用 Compose 仍默认使用 `latest`，将 TCP 40000 发布到宿主机所有地址，默认 JSON 允许全部来源。** 首次启动前必须按所需接入范围调整；仅供本机或容器使用时，按[本机部署步骤](#仅本机与其他容器使用-socks5)限制入口。
 
 ## 给部署 Agent 的操作约定
 
 本节适用于帮助用户部署、升级或排障的 agent。已有用户要求优先；不要重复询问已经明确的选择，也不要把某一台服务器的路径、端口或网络当作项目默认值。
+
+### 先核对容量和版本
+
+| 项目 | 新部署默认值 | 来源 |
+|---|---:|---|
+| 内存上限 | 512 MiB | Compose 的 `WARPDECK_MEM_LIMIT` |
+| 内存与 Swap 合计上限 | 640 MiB | `WARPDECK_MEMSWAP_LIMIT`，其中最多 128 MiB 可用于 Swap |
+| 进程和线程总上限 | 256 | `WARPDECK_PIDS_LIMIT` |
+| SOCKS 并发连接 | 128 | 镜像初始 JSON 的 `socks.max_connections` |
+| TCP 监听等待队列 | 128 | 镜像初始 JSON 的 `socks.backlog` |
+
+- **全新部署**用同一提交的 Compose 和镜像。没有资源覆盖需求时，`.env` 只需固定镜像。无需重复写入 JSON 或执行 reload。先限制端口和来源，再接入业务。
+- **已有部署**先比对下方命令输出与目标值。五项已符合且没有其他升级需求时，直接验收，保留正在运行的容器。用户自定义的限制优先。若 `config_in_sync=false`，先确认待应用的修改，避免一次 reload 带入无关设置。
+- **旧版兼容**。`v0.0.4` 原版 Compose 限制为 256 MiB、384 MiB 和 96，原版镜像首次创建 32 并发并自动计算队列。旧版可按[调优指南](TUNING.md)显式设置这五项。不要清空数据卷来获取默认值。
+
+在已有实例或新服务就绪后执行以下检查。先在部署目录确认 `docker compose config` 的生效值，避免对外粘贴包含私有配置的完整输出。
+
+```sh
+docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.PidsLimit}}' "$(docker compose ps -q warp)"
+docker compose exec -T warp warpdeck status --json
+docker compose exec -T warp ss -lnt
+```
+
+默认资源输出应为 `536870912 671088640 256`。代理模式检查 `config_in_sync=true`、`socks_capacity.max_connections=128`、`socks_capacity.requested_backlog=128`。在容器内监听端口（默认 1080）核对 `Send-Q` 是否为 128。若更小，先检查 `somaxconn`。记录 `ListenOverflows` 和 `ListenDrops` 的增量，结合真实请求判断转发情况。
+
+### 部署流程
 
 1. **先检查现状。** 核对架构、Docker/Compose、TUN、已有容器、镜像、Compose 项目名和实际挂载。升级已有部署时读取该部署的 Compose 与已应用状态，保留目录、端口、来源列表、数据卷和注册身份；不要用仓库示例覆盖现有配置。
 2. **确定业务需求。** 明确 `proxy` / `gateway` / `both`、两个地址族各自的出口、客户端位置、监听端口和允许来源。只需要 SOCKS5 时用 `proxy`；宿主机没有原生 IPv6 不代表应禁用 WARP IPv6。用户没有说明的关键接入需求才需要询问。
@@ -73,25 +99,43 @@ DNS 由用户的 Docker 部署提供，容器不会检测宿主机后替换 DNS�
 
 宿主机不需要安装 Go、WARP、3proxy 或 Debian 软件包工具。直接部署需要访问 GHCR 下载镜像；运行阶段需要访问 Cloudflare 注册服务和隧道端点。公开镜像无需 GitHub 账户或 `docker login`。
 
-获取部署文件并进入项目目录（克隆源码不代表需要编译）：
+**新建部署目录**。下方两种方式任选其一。先确认 [main 对应的镜像构建](https://github.com/poohyeban/warpdeck/actions/workflows/image.yml)已经成功。若镜像尚未发布，等待该提交构建完成，避免回退到旧默认值。已有部署请跳至[升级步骤](#日常维护与升级)。
+
+有 Git 时使用克隆的提交号。
 
 ```sh
+set -eu
 git clone https://github.com/poohyeban/warpdeck.git
 cd warpdeck
+rev=$(git rev-parse HEAD)
 ```
 
-如果不想克隆仓库，也可以只下载通用 Compose 文件：
+没有 Git 时，从成功的 main 构建复制完整的 40 位提交号，用同一提交下载 Compose。
 
 ```sh
+set -eu
 mkdir warpdeck && cd warpdeck
-curl -fL https://raw.githubusercontent.com/poohyeban/warpdeck/v0.0.4/compose.yaml -o compose.yaml
+printf '输入完整提交号并回车\n'
+read -r rev
+printf '%s\n' "$rev" | grep -Eq '^[0-9a-f]{40}$'
+curl -fL "https://raw.githubusercontent.com/poohyeban/warpdeck/$rev/compose.yaml" -o compose.yaml
 ```
 
-以上两种方式选一种即可。先按接入范围修改 Compose 的 `ports`（[本机示例](#仅本机与其他容器使用-socks5)），再选择镜像。以下写入命令只用于尚无 `.env` 的新目录；已有文件只修改 `WARPDECK_IMAGE` 一项，保留其他变量：
+在同一终端拉取对应镜像，核对源码版本并锁定摘要。以下命令只在没有 `.env` 的新目录运行。
 
 ```sh
-printf '%s\n' 'WARPDECK_IMAGE=ghcr.io/poohyeban/warpdeck:0.0.4' > .env
+test ! -e .env
+repo=ghcr.io/poohyeban/warpdeck
+image="$repo:sha-$rev"
+docker pull "$image"
+test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$rev"
+pin=$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$image" | grep -E '^ghcr\.io/poohyeban/warpdeck@sha256:[0-9a-f]{64}$' | head -1)
+test -n "$pin"
+printf 'WARPDECK_IMAGE=%s\n' "$pin" > .env
+test "$(docker compose config --images)" = "$pin"
 ```
+
+**启动前**按接入范围修改 Compose 的 `ports`。仅本机使用时替换为 `"127.0.0.1:40000:1080/tcp"`，详见[本机示例](#仅本机与其他容器使用-socks5)。通用模板会发布到所有地址，不要在来源未受限时直接对公网开放。
 
 检查宿主机环境后拉取、启动：
 
@@ -131,7 +175,7 @@ curl -g --fail --max-time 20 --socks5-hostname 127.0.0.1:40000 'https://[2606:47
 
 ## 镜像标签与自动发布
 
-当前版本：[v0.0.4](https://github.com/poohyeban/warpdeck/releases/tag/v0.0.4)。新增 SOCKS 并发与队列独立调节、TCP 和超时设置、容器资源配置及容量诊断，详情见 [更新记录](CHANGELOG.md)。
+此前发布的版本（使用旧默认值）[v0.0.4](https://github.com/poohyeban/warpdeck/releases/tag/v0.0.4)。新增 SOCKS 并发与队列独立调节、TCP 和超时设置、容器资源配置及容量诊断，详情见 [更新记录](CHANGELOG.md)。
 
 镜像地址：[ghcr.io/poohyeban/warpdeck](https://github.com/poohyeban/warpdeck/pkgs/container/warpdeck)。构建记录：[GitHub Actions](https://github.com/poohyeban/warpdeck/actions/workflows/image.yml)。
 
@@ -141,7 +185,7 @@ curl -g --fail --max-time 20 --socks5-hostname 127.0.0.1:40000 'https://[2606:47
 | `ghcr.io/poohyeban/warpdeck:main` | 与主分支发布对应 |
 | `ghcr.io/poohyeban/warpdeck:sha-<完整提交 SHA>` | 按源码提交查找镜像；同一提交重新构建时仍可能更新 |
 | `ghcr.io/poohyeban/warpdeck:0.0.4` | 对应 `v0.0.4` 版本标签，通过发布工作流构建 |
-| `ghcr.io/poohyeban/warpdeck:0.0.4@sha256:<摘要>` | 同时标明版本并固定镜像内容，建议用于稳定部署；摘要以实际拉取结果为准 |
+| `ghcr.io/poohyeban/warpdeck:0.0.4@sha256:<摘要>` | 旧版固定镜像内容的写法，新部署请按上文锁定当前提交；摘要以实际拉取结果为准 |
 
 通过环境变量选择已有标签或 digest。建议把选择写入本机 `.env`（已被 Git 忽略），之后每次 Compose 操作都会使用同一镜像：
 
@@ -152,7 +196,7 @@ docker image inspect ghcr.io/poohyeban/warpdeck:0.0.4 \
   --format 'digests={{json .RepoDigests}} version={{index .Config.Labels "org.opencontainers.image.version"}} revision={{index .Config.Labels "org.opencontainers.image.revision"}}'
 ```
 
-把 `.env` 的 `WARPDECK_IMAGE` 改为 `ghcr.io/poohyeban/warpdeck:0.0.4@sha256:<RepoDigests 中的实际摘要>`，不要把示例占位符原样写入。`RepoDigests` 中仓库引用的摘要用于拉取固定内容，不能用容器 ID、源码 SHA 或随意选取的本地镜像 ID 替代。随后执行 `docker compose config --quiet` 和 `docker compose config --images` 核对解析结果；shell 中同名变量也可能覆盖 `.env`。
+仅在需要保留旧版时，把 `.env` 的 `WARPDECK_IMAGE` 改为 `ghcr.io/poohyeban/warpdeck:0.0.4@sha256:<RepoDigests 中的实际摘要>`，不要把示例占位符原样写入。`RepoDigests` 中仓库引用的摘要用于拉取固定内容，不能用容器 ID、源码 SHA 或随意选取的本地镜像 ID 替代。随后执行 `docker compose config --quiet` 和 `docker compose config --images` 核对解析结果；shell 中同名变量也可能覆盖 `.env`。
 
 `latest` 和 `main` 是移动标签，版本标签也不能替代内容摘要；获取镜像的新版本需要手动 `pull` 并重建容器，运行中的容器不会自动更新。仅发布 `linux/amd64`；Apple Silicon 或 ARM VPS 不属于原生支持平台。
 
@@ -177,7 +221,8 @@ docker image inspect ghcr.io/poohyeban/warpdeck:0.0.4 \
       "0.0.0.0/0",
       "::/0"
     ],
-    "max_connections": 32,
+    "max_connections": 128,
+    "backlog": 128,
     "resolution": "prefer_ipv6",
     "udp": true
   },
@@ -210,7 +255,7 @@ docker image inspect ghcr.io/poohyeban/warpdeck:0.0.4 \
 | `socks.listen` | SOCKS 监听 IP，可设本地 IPv4/IPv6 地址或通配地址 |
 | `socks.port` | SOCKS TCP 端口，1–65535 |
 | `socks.allowed_sources` | 允许连接 SOCKS 的来源 IP/CIDR，支持 IPv4/IPv6；`[]` 拒绝全部 |
-| `socks.backlog` | 可选，等待队列长度。0 或省略时沿用 3proxy 自动值 |
+| `socks.backlog` | 可选，等待队列长度。新部署显式设为 128。0 或省略时沿用 3proxy 自动值 |
 | `socks.buffer_bytes` | 可选，0 使用默认缓冲，或填 4096–1048576 字节 |
 | `socks.tcp_nodelay`、`socks.tcp_keepalive` | 可选，布尔值，默认不添加对应 TCP 选项 |
 | `socks.timeouts` | 可选，按名称覆盖单个或多个超时，单位秒 |
@@ -248,7 +293,8 @@ docker compose exec warp warpdeck config set socks.allowed_sources '["0.0.0.0/0"
 docker compose exec warp warpdeck config set gateway.allowed_sources '["0.0.0.0/0","::/0"]'
 docker compose exec warp warpdeck config set egress.ipv4 '"warp"'
 docker compose exec warp warpdeck config set egress.ipv6 '"native"'
-docker compose exec warp warpdeck config set socks.max_connections 32
+docker compose exec warp warpdeck config set socks.max_connections 128
+docker compose exec warp warpdeck config set socks.backlog 128
 docker compose exec warp warpdeck config set socks.udp false
 
 # 查看、校验，然后明确应用。
@@ -546,9 +592,7 @@ docker compose down
 docker compose up -d
 ```
 
-**高并发部署**建议先看[转发调优指南](TUNING.md)。例如同时设置 `socks.max_connections=128` 和 `socks.backlog=128`，并在部署目录的 `.env` 中配置 `WARPDECK_MEM_LIMIT`、`WARPDECK_MEMSWAP_LIMIT`、`WARPDECK_PIDS_LIMIT`。查看 [示例](.env.example) 和 `warpdeck status --json` 的 `socks_capacity`。
-
-Compose 默认限制容器内存为 256 MiB、内存与 Swap 合计为 384 MiB、进程数为 96。`memswap_limit` 不会替宿主机创建 Swap；实际是否可用取决于宿主机。最大 SOCKS 并发默认为 32，资源消耗还取决于官方客户端版本、流量和连接数，不保证固定内存占用。日志每份 2 MiB、最多 2 份。
+**资源规划**参见[转发调优指南](TUNING.md)。新模板限制容器内存为 512 MiB、内存与 Swap 合计为 640 MiB、进程及线程数为 256。可参考[环境变量示例](.env.example)覆盖这三项。`memswap_limit` 不会替宿主机创建 Swap；实际是否可用取决于宿主机。新部署的 SOCKS 并发和监听队列均为 128，资源消耗还取决于官方客户端版本、流量和连接数，不保证固定内存占用。日志每份 2 MiB、最多 2 份。
 
 更新前保留当前镜像，并备份两个数据卷到仓库外的私有位置。`warp-data` 含 WARP 身份；`warpdeck-state` 含请求配置和已应用快照，应同时保留。分享诊断材料前检查账户信息，不要提交卷内容或实际部署的 Compose 覆盖文件。
 

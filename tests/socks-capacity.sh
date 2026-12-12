@@ -9,8 +9,6 @@ cd /tmp
 mkdir -p /run/warpdeck /var/lib/warpdeck /tmp/web
 echo "$$" >/run/warpdeck/supervisor.pid
 sed 's/"eth0"/"lo"/;s/"::"/"127.0.0.1"/' /etc/warpdeck/default.json >/var/lib/warpdeck/config.json
-warpdeck config set socks.max_connections 128
-warpdeck config set socks.backlog 128
 warpdeck config set socks.buffer_bytes 32768
 warpdeck config set socks.timeouts.connect 10
 warpdeck config set socks.tcp_keepalive true
